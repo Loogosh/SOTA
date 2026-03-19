@@ -20,12 +20,11 @@ local AuctionedItemLink			= ""
 local AuctionedItemMsg			= ""
 local AuctionState				= STATE_NONE
 
--- Сброс контекста аукциона (ставки/выбор/минималка) без чата/ДКП.
--- Нужен, чтобы не тянуть ставки/минималки между предметами, в т.ч. из LootAssistant.
+-- Сброс контекста аукциона (ставки/выбор) без чата/ДКП.
+-- ВАЖНО: не трогаем SOTA_Minimum_Bid — он задаётся в SOTA_StartAuction из команды.
 function SOTA_ResetAuctionContext()
 	IncomingBidsTable = { };
 	SOTA_FirstBid = true;
-	SOTA_Minimum_Bid = 0;
 	SOTA_ClearSelectedPlayer();
 	SOTA_UpdateBidElements();
 end
