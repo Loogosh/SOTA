@@ -330,6 +330,12 @@ function SOTA_LA_StartRollForItem(lootKey)
 		localEcho("[Loot Assistant] Нужно быть помощником или лидером рейда")
 		return false
 	end
+
+	-- Важно: перед стартом нового аукциона чистим состояние аукциона,
+	-- чтобы MinBid/last-highest не “утекали” с прошлого предмета.
+	if SOTA_ResetAuctionContext then
+		SOTA_ResetAuctionContext()
+	end
 	
 	-- Получаем минимальную ставку для этого предмета
 	local minBid = SOTA_GetItemPriceForAuction(entry.link)

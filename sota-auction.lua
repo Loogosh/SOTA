@@ -20,6 +20,16 @@ local AuctionedItemLink			= ""
 local AuctionedItemMsg			= ""
 local AuctionState				= STATE_NONE
 
+-- Сброс контекста аукциона (ставки/выбор/минималка) без чата/ДКП.
+-- Нужен, чтобы не тянуть ставки/минималки между предметами, в т.ч. из LootAssistant.
+function SOTA_ResetAuctionContext()
+	IncomingBidsTable = { };
+	SOTA_FirstBid = true;
+	SOTA_Minimum_Bid = 0;
+	SOTA_ClearSelectedPlayer();
+	SOTA_UpdateBidElements();
+end
+
 
 
 function SOTA_GetSecondCounter()
@@ -103,8 +113,7 @@ function SOTA_StartAuction(msg)
 	end
 	
 
-	IncomingBidsTable = { };
-	SOTA_UpdateBidElements();
+	SOTA_ResetAuctionContext();
 	SOTA_OpenAuctionUI();
 
 	SOTA_SetAuctionState(STATE_AUCTION_RUNNING, SOTA_CONFIG_AuctionTime);
@@ -361,13 +370,6 @@ function SOTA_RegisterBid(playername, bid, bidtype, playerclass, rankname, ranki
 	IncomingBidsTable = SOTA_RenumberTable(IncomingBidsTable);
 	
 	IncomingBidsTable[table.getn(IncomingBidsTable) + 1] = { playername, bid, bidtype, playerclass, rankname, rankindex };
-
-	-- Sort by DKP, then BidType (so MS bids are before OS bids)
-	SOTA_SortTableDescending(IncomingBidsTable, 2);
-	if SOTA_CONFIG_EnableOSBidding == 1 then
-		SOTA_SortTableAscending(IncomingBidsTable, 3);
-	end
- 
 	SOTA_UpdateBidElements();
 end
 
@@ -441,20 +443,25 @@ function SOTA_HandlePlayerPass(playername)
 		return;
 	end;
 
-	local lastbid = IncomingBidsTable[1];
-	if not(playername == lastbid[1]) then
+	-- Паснуть можно только если игрок владеет текущей highest-ставкой (а не “первой строкой истории”).
+	local highestBid = SOTA_GetHighestBid();
+	if not highestBid then
+		SOTA_whisper(playername, "Нет ставок на этот аукцион, чтобы паснуть");
+		return;
+	end
+	if not(playername == highestBid[1]) then
 		SOTA_whisper(playername, "Можно паснуть только если ты поставил больше всех!");
 		return;
 	end;
 
-	if (size > 1) then
-		local nextbid = IncomingBidsTable[2];
-		raidEcho(string.format("%s паснул; наивысшая ставка теперь у %s - %d ДКП", playername, nextbid[1], nextbid[2]));
+	-- Удаляем highest-ставку и сообщаем новый highest (если есть).
+	SOTA_UnregisterBid(highestBid[1], highestBid[2]);
+	local nextHighest = SOTA_GetHighestBid();
+	if nextHighest then
+		raidEcho(string.format("%s паснул; наивысшая ставка теперь у %s - %d ДКП", playername, nextHighest[1], nextHighest[2]));
 	else
 		raidEcho(string.format("%s паснул; Теперь нет активных ставок", playername));
-	end;
-
-	SOTA_UnregisterBid(lastbid[1], lastbid[2]);		
+	end
 end;
 
 
@@ -500,15 +507,18 @@ function SOTA_UpdateBidElements()
 	end
 
 	local bidder, bid, playerclass, rank;
+	local size = table.getn(IncomingBidsTable);
 	for n=1, MAX_BIDS, 1 do
-		if table.getn(IncomingBidsTable) < n then
+		-- Показываем историю: сверху самая новая ставка
+		local srcIndex = size - (n - 1);
+		if srcIndex < 1 then
 			bidder = "";
 			bid = "";
 			bidcolor = { 64, 255, 64 };
 			playerclass = "";
 			rank = "";
 		else
-			local cbid = IncomingBidsTable[n];
+			local cbid = IncomingBidsTable[srcIndex];
 			bidder = cbid[1];
 			bidcolor = { 64, 255, 64 };
 			if cbid[3] == 2 then
@@ -681,7 +691,10 @@ function SOTA_FinishAuction()
 		if table.getn(IncomingBidsTable) > 0 then
 			local selectedBid = SOTA_GetSelectedBid();
 			if not selectedBid then
-				SOTA_ShowSelectedPlayer(IncomingBidsTable[1][1], IncomingBidsTable[1][2]);
+				local highestBid = SOTA_GetHighestBid();
+				if highestBid then
+					SOTA_ShowSelectedPlayer(highestBid[1], highestBid[2]);
+				end
 			end
 		end
 	end
@@ -698,7 +711,7 @@ function SOTA_CancelAuction()
 	local state = SOTA_GetAuctionState();
 	if state == STATE_AUCTION_RUNNING or state == STATE_AUCTION_PAUSED then
 		IncomingBidsTable = { }
-		SOTA_SetAuctionState(STATE_AUCTION_NONE);
+		SOTA_SetAuctionState(STATE_NONE);
 		--publicEcho("Auction was Cancelled");		
 		--publicEcho(SOTA_getConfigurableMessage(SOTA_MSG_OnCancel, AuctionedItemLink));
 		SOTA_EchoEvent(SOTA_MSG_OnCancel, AuctionedItemLink);
@@ -762,22 +775,43 @@ end
 
 
 function SOTA_GetHighestBid(bidtype)
-	if bidtype and bidtype == 1 then
-		-- Find highest MS bid:
-		for n=1, table.getn(IncomingBidsTable), 1 do
-			if IncomingBidsTable[n][3] == 1 then
-				return IncomingBidsTable[n];
+	-- IncomingBidsTable хранит историю ставок; highest вычисляем сканированием.
+	local best = nil;
+	for n=1, table.getn(IncomingBidsTable), 1 do
+		local b = IncomingBidsTable[n];
+		if b then
+			-- bidtype==1: только MS
+			if bidtype and bidtype == 1 and b[3] ~= 1 then
+				-- skip
+			else
+				if not best then
+					best = b;
+				else
+					local bestBid = 1 * (best[2] or 0);
+					local candBid = 1 * (b[2] or 0);
+					if candBid > bestBid then
+						best = b;
+					elseif candBid == bestBid then
+						-- tie-breaker: MS выше OS, затем ранг (меньший rankIndex выше), затем более новая ставка
+						local bestType = best[3] or 1;
+						local candType = b[3] or 1;
+						if candType < bestType then
+							best = b;
+						elseif candType == bestType then
+							local bestR = best[6] or 99;
+							local candR = b[6] or 99;
+							if candR < bestR then
+								best = b;
+							elseif candR == bestR then
+								best = b;
+							end
+						end
+					end
+				end
 			end
-		end	
-	else
-		--	Find highest bid regardless of type.
-		--	Note: This might be an MS bid - OS bidders will have to ignore this!
-		if table.getn(IncomingBidsTable) > 0 then
-			return IncomingBidsTable[1];
 		end
 	end
-
-	return nil;
+	return best;
 end
 
 

@@ -1107,7 +1107,7 @@ function SOTA_GetItemPriceForAuction(itemLink)
 		localEcho(string.format("[LA DEBUG] GetItemPriceForAuction: raidType='%s'", tostring(raidType)))
 	end
 	
-	-- Если не в особой зоне - используем MinBid из настроек
+	-- Если не в особой зоне - используем MinBid из текущего аукциона/стратегии
 	if not raidType then
 		local minBid = SOTA_GetMinimumBid() or 100
 		if SOTA_LA_DebugMode then
