@@ -1010,9 +1010,9 @@ function SOTA_GetItemTypeBySlot(itemId)
 	-- Принимаем itemId (число) вместо itemLink
 	if not itemId or itemId == 0 then
 		if SOTA_LA_DebugMode then
-			localEcho("[LA DEBUG] GetItemTypeBySlot: itemId невалидный, возврат 'Прочее'")
+			localEcho("[LA DEBUG] GetItemTypeBySlot: itemId невалидный, возврат 'Одежда' (по умолчанию)")
 		end
-		return "Прочее"
+		return "Одежда"
 	end
 	
 	-- Вызываем GetItemInfo с itemId (числом)
@@ -1026,12 +1026,12 @@ function SOTA_GetItemTypeBySlot(itemId)
 			itemId, tostring(itemName), tostring(itemType), tostring(itemSubType), tostring(itemEquipLoc)))
 	end
 	
-	-- Если GetItemInfo вернул nil (предмет не закеширован), возвращаем "Прочее"
+	-- Если GetItemInfo вернул nil (предмет не закеширован), используем "Одежда"
 	if not itemEquipLoc or itemEquipLoc == "" then 
 		if SOTA_LA_DebugMode then
-			localEcho("[LA DEBUG] itemEquipLoc пустой или nil, возврат 'Прочее' (по умолчанию)")
+			localEcho("[LA DEBUG] itemEquipLoc пустой или nil, возврат 'Одежда' (по умолчанию)")
 		end
-		return "Прочее"
+		return "Одежда"
 	end
 	
 	local result = nil
@@ -1128,7 +1128,7 @@ function SOTA_GetItemPriceForAuction(itemLink)
 	
 	-- Определяем тип предмета по itemId
 	local itemType = SOTA_GetItemTypeBySlot(itemId)
-	-- itemType теперь всегда возвращает значение (минимум "Прочее")
+	-- itemType теперь всегда возвращает значение (минимум "Одежда")
 	
 	-- Получаем цену из таблицы ItemDKP
 	local price = SOTA_GetItemDKPValue(itemType, raidType)
@@ -1143,6 +1143,15 @@ function SOTA_GetItemPriceForAuction(itemLink)
 			localEcho(string.format("[LA DEBUG] Используем цену из ItemDKP: %d", price))
 		end
 		return price
+	end
+
+	-- Если конкретный тип не дал цену, принудительно берем цену "Одежда".
+	local clothesPrice = SOTA_GetItemDKPValue("Одежда", raidType)
+	if clothesPrice and clothesPrice > 0 then
+		if SOTA_LA_DebugMode then
+			localEcho(string.format("[LA DEBUG] Fallback на цену 'Одежда' из ItemDKP: %d", clothesPrice))
+		end
+		return clothesPrice
 	end
 	
 	-- Fallback на MinBid
