@@ -209,7 +209,10 @@ SOTA_FirstBid 					= true;
 --]]
 function echo(msg)
 	if msg then
-		DEFAULT_CHAT_FRAME:AddMessage(SOTA_COLOUR_CHAT .. msg .. SOTA_CHAT_END)
+		local chatFrame = SELECTED_CHAT_FRAME or DEFAULT_CHAT_FRAME
+		if chatFrame and chatFrame.AddMessage then
+			chatFrame:AddMessage(SOTA_COLOUR_CHAT .. msg .. SOTA_CHAT_END)
+		end
 	end
 end
 

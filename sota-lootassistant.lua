@@ -11,6 +11,35 @@
 -- Глобальная таблица отсканированного лута
 SOTA_ScannedLoot = {}
 
+--[[
+--	======================
+--	МОДУЛЬ: Loot Dedup Cache
+--	======================
+--	Сессионный кеш, чтобы повторное открытие лута босса
+--	не добавляло дубликаты предметов в UI/список.
+--]]
+local SOTA_LA_SeenItems = {} -- [cacheKey] = lastSeenTimestamp
+local SOTA_LA_LOOT_WINDOW = 240 -- 4 минуты
+
+local function SOTA_LA_CleanupOldSeenItems(now)
+	for key, timestamp in pairs(SOTA_LA_SeenItems) do
+		if (now - timestamp) > SOTA_LA_LOOT_WINDOW then
+			SOTA_LA_SeenItems[key] = nil
+		end
+	end
+end
+
+-- cacheKey включает mobName/zone, чтобы не перемешивать лут разных боссов/локаций
+local function SOTA_LA_GetItemKey(normLink, quantity, mobName, zone)
+	return string.format(
+		"%s:%s|%s|%s",
+		tostring(normLink or ""),
+		tostring(quantity or 1),
+		tostring(mobName or "unknown"),
+		tostring(zone or "Unknown")
+	)
+end
+
 -- Конфигурация (сохраняется между сессиями через SavedVariables)
 SOTA_CONFIG_LA_MinQuality = SOTA_CONFIG_LA_MinQuality or 4  -- По умолчанию: эпики
 SOTA_CONFIG_LA_AutoOpen = SOTA_CONFIG_LA_AutoOpen or 1      -- Автооткрытие окна
@@ -163,8 +192,14 @@ function SOTA_LA_OnLootOpened()
 		return
 	end
 
+	local now = time()
+	SOTA_LA_CleanupOldSeenItems(now)
+
 	local numItems = GetNumLootItems()
 	if not numItems or numItems == 0 then return end
+
+	local mobName = UnitName("target") or "unknown"
+	local zone = GetRealZoneText() or "Unknown"
 	
 	-- Удаляем старые предметы со статусом "taken" (они из предыдущего лута)
 	for key, entry in pairs(SOTA_ScannedLoot) do
@@ -194,23 +229,38 @@ function SOTA_LA_OnLootOpened()
 			if shouldInclude then
 				local itemId = ExtractItemId(link)
 				if itemId then
-					local lootKey = GenerateLootKey(itemId, slot)
-					
-					SOTA_ScannedLoot[lootKey] = {
-						itemId = itemId,
-						link = link,
-						name = itemName,
-						quality = quality,
-						slot = slot,
-						texture = texture,
-						quantity = quantity,
-						winner = nil,
-						status = "pending",  -- pending, rolling, finished, given
-						sessionId = tostring(time()),
-						timestamp = time()
-					}
-					
-					scannedCount = scannedCount + 1
+					local normLink = NormalizeItemLink(link)
+					local cacheKey = SOTA_LA_GetItemKey(normLink, quantity, mobName, zone)
+
+					-- Дедуп: не добавляем повторно тот же предмет этого босса/локации
+					if SOTA_LA_SeenItems[cacheKey] then
+						if SOTA_LA_DebugMode then
+							localEcho(string.format("[LA DEBUG] Skip dup loot item: %s", itemName))
+						end
+					else
+						SOTA_LA_SeenItems[cacheKey] = now
+						local lootKey = GenerateLootKey(itemId, slot)
+						
+						SOTA_ScannedLoot[lootKey] = {
+							itemId = itemId,
+							link = link,
+							normLink = normLink,
+							name = itemName,
+							quality = quality,
+							slot = slot,
+							texture = texture,
+							quantity = quantity,
+							winner = nil,
+							status = "pending",  -- pending, rolling, finished, given
+							sessionId = tostring(time()),
+							cacheKey = cacheKey,
+							mobName = mobName,
+							zone = zone,
+							timestamp = time()
+						}
+						
+						scannedCount = scannedCount + 1
+					end
 				end
 			end
 		end
@@ -277,14 +327,6 @@ end
 -- Закрытие окна лута
 function SOTA_LA_OnLootClosed()
 	LootWindowOpen = false
-	
-	-- Помечаем предметы, которые ещё не выданы
-	for key, entry in pairs(SOTA_ScannedLoot) do
-		if entry.status == "finished" then
-			-- Предмет выигран, но не выдан из окна лута - нужен трейд
-			entry.needsTrade = true
-		end
-	end
 end
 
 -- Получение отсканированного лута для UI
@@ -439,6 +481,73 @@ function SOTA_LA_FindRaidMemberIndex(playerName)
 	return nil
 end
 
+-- Находим актуальный слот с этим предметом в текущем окне лута.
+-- Это нужно, чтобы после повторного открытия лута не выдавать предмет
+-- из "старого" slot (слоты в Master Loot могут смещаться).
+local function SOTA_LA_FindLootSlotForEntry(entry)
+	if not entry or not entry.itemId then return nil end
+
+	local expectedItemId = entry.itemId
+	local expectedNorm = entry.normLink
+	if not expectedNorm and entry.link then
+		expectedNorm = NormalizeItemLink(entry.link)
+	end
+	local expectedQty = entry.quantity
+
+	local numItems = GetNumLootItems() or 0
+	if numItems <= 0 then return nil end
+
+	-- helper: сравнение кандидатов по itemId + (опционально normLink/quantity)
+	local function slotMatches(slot, requireQty)
+		local link = GetLootSlotLink(slot)
+		if not link then return false end
+
+		local id = ExtractItemId(link)
+		if id ~= expectedItemId then return false end
+
+		if expectedNorm then
+			local normLink = NormalizeItemLink(link)
+			if not normLink or normLink ~= expectedNorm then
+				return false
+			end
+		end
+
+		if requireQty and expectedQty ~= nil then
+			local _, _, qty = GetLootSlotInfo(slot)
+			qty = qty or 1
+			if qty ~= expectedQty then
+				return false
+			end
+		end
+
+		return true
+	end
+
+	-- 1) Максимально точное совпадение: normLink + quantity (если quantity известна)
+	for slot = 1, numItems do
+		if slotMatches(slot, true) then
+			return slot
+		end
+	end
+
+	-- 2) Более грубое: itemId + normLink
+	for slot = 1, numItems do
+		if slotMatches(slot, false) then
+			return slot
+		end
+	end
+
+	-- 3) Последнее: только itemId (на случай если normLink не заполнен)
+	for slot = 1, numItems do
+		local link = GetLootSlotLink(slot)
+		if link and ExtractItemId(link) == expectedItemId then
+			return slot
+		end
+	end
+
+	return nil
+end
+
 -- Прямая выдача предмета из окна лута
 function SOTA_LA_GiveItemFromLoot(lootKey)
 	local entry = SOTA_ScannedLoot[lootKey]
@@ -456,16 +565,38 @@ function SOTA_LA_GiveItemFromLoot(lootKey)
 		localEcho(string.format("[LA DEBUG] GiveItemFromLoot: предмет=%s, slot=%d, winner=%s", entry.name, entry.slot, entry.winner))
 	end
 	
-	-- Проверяем, открыто ли окно лута и предмет из лута (не из сумки)
-	if entry.slot == 0 or not LootWindowOpen or GetNumLootItems() == 0 then
+	-- В трейд уходим только когда предмет явно в режиме трейда (в сумке).
+	local canTradeFallback = (entry.needsTrade == true) or (entry.status == "finished" and entry.slot == 0)
+	
+	-- Если окно лута закрыто, не переводим в трейд автоматически,
+	-- кроме явного "в сумке/needsTrade" состояния.
+	if not LootWindowOpen or GetNumLootItems() == 0 then
 		if SOTA_LA_DebugMode then
 			localEcho(string.format("[LA DEBUG] Окно лута закрыто или предмет из сумки (slot=%d, LootWindowOpen=%s, GetNumLootItems=%d)", 
 				entry.slot, tostring(LootWindowOpen), GetNumLootItems()))
 		end
-		localEcho("[Loot Assistant] Окно лута закрыто или предмет в сумке. Используйте трейд для выдачи.")
-		entry.needsTrade = true
-		SOTA_LA_RefreshList()
+		if canTradeFallback then
+			localEcho("[Loot Assistant] Предмет в сумке/режиме трейда. Используйте трейд для выдачи.")
+			entry.needsTrade = true
+			SOTA_LA_RefreshList()
+		else
+			localEcho("[Loot Assistant] Откройте окно лута и попробуйте выдать снова.")
+		end
 		return
+	end
+
+	-- Обновляем slot: после повторного LOOT_OPENED/частичных выдач
+	-- slot в UI может не совпадать с текущей позицией предмета в окне.
+	do
+		local currentSlot = SOTA_LA_FindLootSlotForEntry(entry)
+		if currentSlot then
+			entry.slot = currentSlot
+		else
+			-- Не переводим в трейд автоматически: сначала пробуем выдачу из лута.
+			SOTA_LA_RefreshList()
+			localEcho(string.format("[Loot Assistant] Не нашли предмет %s в текущем окне лута. Если предмет уже в сумке, используйте трейд.", tostring(entry.name)))
+			return
+		end
 	end
 	
 	-- Находим индекс победителя в списке кандидатов
@@ -642,15 +773,33 @@ function SOTA_LA_OnUpdate(elapsed)
 		if GivingTimers[key] >= GivingTimeout then
 			local entry = SOTA_ScannedLoot[key]
 			if entry and entry.status == "giving" then
-				-- Таймаут - предмет не был выдан (инвентарь переполнен?)
-				entry.status = "finished"  -- Возвращаем статус для повторной попытки
 				GivingTimers[key] = nil
-				
-				localEcho(string.format("[Loot Assistant] Не удалось выдать %s игроку %s (возможно, инвентарь полон)", entry.name, entry.winner))
-				if SOTA_LA_DebugMode then
-					localEcho(string.format("[LA DEBUG] Таймаут выдачи для %s (key=%s)", entry.name, key))
+
+				-- Защита от ложного таймаута:
+				-- если предмет уже исчез из текущего окна лута, считаем выдачу успешной
+				-- даже если событие LOOT_SLOT_CLEARED не пришло.
+				local slotStillExists = false
+				if LootWindowOpen and (GetNumLootItems() or 0) > 0 then
+					local currentSlot = SOTA_LA_FindLootSlotForEntry(entry)
+					slotStillExists = (currentSlot ~= nil)
 				end
-				
+
+				if slotStillExists then
+					-- Предмет всё ещё в лут-окне: считаем, что выдача не удалась
+					entry.status = "finished"  -- Возвращаем статус для повторной попытки
+					localEcho(string.format("[Loot Assistant] Не удалось выдать %s игроку %s (возможно, инвентарь полон)", entry.name, entry.winner))
+					if SOTA_LA_DebugMode then
+						localEcho(string.format("[LA DEBUG] Таймаут выдачи для %s (key=%s)", entry.name, key))
+					end
+				else
+					-- Предмета в луте уже нет: считаем успешной выдачей
+					SOTA_ScannedLoot[key] = nil
+					if SOTA_LA_DebugMode then
+						localEcho(string.format("[LA DEBUG] Таймаут без LOOT_SLOT_CLEARED, но предмет исчез: %s (key=%s)", entry.name, key))
+					end
+					localEcho(string.format("[Loot Assistant] Предмет %s успешно выдан и удален из списка", entry.name))
+				end
+
 				SOTA_LA_RefreshList()
 			else
 				-- Предмет уже не в списке или статус изменился
@@ -1077,6 +1226,7 @@ SlashCmdList["SOTALA"] = function(msg)
 		SOTA_LA_CloseWindow()
 	elseif msg == "clear" then
 		SOTA_ScannedLoot = {}
+		SOTA_LA_SeenItems = {}
 		SOTA_LA_RefreshList()
 		localEcho("[Loot Assistant] Список лута очищен")
 	elseif msg == "test" then
