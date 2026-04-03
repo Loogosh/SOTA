@@ -211,7 +211,13 @@ function SOTA_LA_OnLootOpened()
 		end
 	end
 	
-	local scannedCount = 0
+	-- Делаем 2 прохода:
+	-- 1) считаем, сколько слотов с одинаковым cacheKey сейчас в окне лута
+	-- 2) добавляем в SOTA_ScannedLoot только недостающие записи
+	-- (это позволяет корректно показывать 2 одинаковых предмета в разных слотах).
+	local lootSlots = {}       -- массив "подходящих" слотов в текущем окне
+	local occCountByKey = {}  -- cacheKey -> количество в текущем окне
+	local occIndexByKey = {}  -- cacheKey -> порядковый номер (для entry.occurrenceIndex)
 	
 	for slot = 1, numItems do
 		local texture, itemName, quantity, quality, locked, isQuestItem, questId, isActive = GetLootSlotInfo(slot)
@@ -231,37 +237,80 @@ function SOTA_LA_OnLootOpened()
 				if itemId then
 					local normLink = NormalizeItemLink(link)
 					local cacheKey = SOTA_LA_GetItemKey(normLink, quantity, mobName, zone)
-
-					-- Дедуп: не добавляем повторно тот же предмет этого босса/локации
-					if SOTA_LA_SeenItems[cacheKey] then
-						if SOTA_LA_DebugMode then
-							localEcho(string.format("[LA DEBUG] Skip dup loot item: %s", itemName))
-						end
-					else
-						SOTA_LA_SeenItems[cacheKey] = now
-						local lootKey = GenerateLootKey(itemId, slot)
-						
-						SOTA_ScannedLoot[lootKey] = {
-							itemId = itemId,
-							link = link,
-							normLink = normLink,
-							name = itemName,
-							quality = quality,
-							slot = slot,
-							texture = texture,
-							quantity = quantity,
-							winner = nil,
-							status = "pending",  -- pending, rolling, finished, given
-							sessionId = tostring(time()),
-							cacheKey = cacheKey,
-							mobName = mobName,
-							zone = zone,
-							timestamp = time()
-						}
-						
-						scannedCount = scannedCount + 1
-					end
+					
+					-- Порядковый номер occurrenceIndex важен при дубликатах
+					occIndexByKey[cacheKey] = (occIndexByKey[cacheKey] or 0) + 1
+					occCountByKey[cacheKey] = (occCountByKey[cacheKey] or 0) + 1
+					
+					SOTA_LA_SeenItems[cacheKey] = now -- только для TTL-очистки
+					
+					table.insert(lootSlots, {
+						slot = slot,
+						itemId = itemId,
+						link = link,
+						normLink = normLink,
+						name = itemName,
+						quality = quality,
+						texture = texture,
+						quantity = quantity,
+						cacheKey = cacheKey,
+						mobName = mobName,
+						zone = zone,
+						occurrenceIndex = occIndexByKey[cacheKey]
+					})
 				end
+			end
+		end
+	end
+	
+	-- Для корректной работы с дублями надо понимать,
+	-- какие occurrenceIndex уже присутствуют в SOTA_ScannedLoot.
+	-- Иначе можно случайно создать 2 entry с одним и тем же occurrenceIndex.
+	local existingOccByKey = {} -- cacheKey -> occurrenceIndex -> true
+	for _, entry in pairs(SOTA_ScannedLoot) do
+		if entry.cacheKey and entry.status ~= "taken" then
+			local idx = entry.occurrenceIndex or entry.occurrence
+			if idx and idx >= 1 then
+				existingOccByKey[entry.cacheKey] = existingOccByKey[entry.cacheKey] or {}
+				existingOccByKey[entry.cacheKey][idx] = true
+			end
+		end
+	end
+	
+	local scannedCount = 0
+	
+	-- Добавляем только те occurrenceIndex, которых ещё нет.
+	for _, slotData in ipairs(lootSlots) do
+		local cacheKey = slotData.cacheKey
+		local idx = slotData.occurrenceIndex
+		local occCount = occCountByKey[cacheKey] or 0
+		
+		if idx and occCount > 0 and idx <= occCount then
+			local hasAlready = existingOccByKey[cacheKey] and existingOccByKey[cacheKey][idx]
+			if not hasAlready then
+				local lootKey = GenerateLootKey(slotData.itemId, slotData.slot)
+				SOTA_ScannedLoot[lootKey] = {
+					itemId = slotData.itemId,
+					link = slotData.link,
+					normLink = slotData.normLink,
+					name = slotData.name,
+					quality = slotData.quality,
+					slot = slotData.slot,
+					texture = slotData.texture,
+					quantity = slotData.quantity,
+					winner = nil,
+					status = "pending",  -- pending, rolling, finished, given
+					sessionId = tostring(time()),
+					cacheKey = cacheKey,
+					mobName = slotData.mobName,
+					zone = slotData.zone,
+					occurrenceIndex = slotData.occurrenceIndex,
+					timestamp = time()
+				}
+				
+				existingOccByKey[cacheKey] = existingOccByKey[cacheKey] or {}
+				existingOccByKey[cacheKey][idx] = true
+				scannedCount = scannedCount + 1
 			end
 		end
 	end
@@ -523,26 +572,70 @@ local function SOTA_LA_FindLootSlotForEntry(entry)
 		return true
 	end
 
+	-- Если в окне было несколько одинаковых предметов,
+	-- нужно сохранять их "порядковый номер" (occurrenceIndex),
+	-- иначе можно выбрать неверный слот.
+	local occurrenceIndex = entry.occurrenceIndex or entry.occurrence
+	if occurrenceIndex and occurrenceIndex < 1 then
+		occurrenceIndex = nil
+	end
+
 	-- 1) Максимально точное совпадение: normLink + quantity (если quantity известна)
+	local exactMatches = {}
 	for slot = 1, numItems do
 		if slotMatches(slot, true) then
-			return slot
+			table.insert(exactMatches, slot)
 		end
 	end
-
+	if table.getn(exactMatches) > 0 then
+		if occurrenceIndex then
+			local idx = occurrenceIndex
+			if idx > table.getn(exactMatches) then
+				idx = table.getn(exactMatches)
+			end
+			if idx < 1 then idx = 1 end
+			return exactMatches[idx]
+		end
+		return exactMatches[1]
+	end
+	
 	-- 2) Более грубое: itemId + normLink
+	local looseMatches = {}
 	for slot = 1, numItems do
 		if slotMatches(slot, false) then
-			return slot
+			table.insert(looseMatches, slot)
 		end
 	end
-
+	if table.getn(looseMatches) > 0 then
+		if occurrenceIndex then
+			local idx = occurrenceIndex
+			if idx > table.getn(looseMatches) then
+				idx = table.getn(looseMatches)
+			end
+			if idx < 1 then idx = 1 end
+			return looseMatches[idx]
+		end
+		return looseMatches[1]
+	end
+	
 	-- 3) Последнее: только itemId (на случай если normLink не заполнен)
+	local idMatches = {}
 	for slot = 1, numItems do
 		local link = GetLootSlotLink(slot)
 		if link and ExtractItemId(link) == expectedItemId then
-			return slot
+			table.insert(idMatches, slot)
 		end
+	end
+	if table.getn(idMatches) > 0 then
+		if occurrenceIndex then
+			local idx = occurrenceIndex
+			if idx > table.getn(idMatches) then
+				idx = table.getn(idMatches)
+			end
+			if idx < 1 then idx = 1 end
+			return idMatches[idx]
+		end
+		return idMatches[1]
 	end
 
 	return nil

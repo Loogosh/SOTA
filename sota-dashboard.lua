@@ -130,6 +130,13 @@ function SOTA_HandleSOTACommand(msg)
 	local playername = UnitName("player");
 	local sign;
 
+	-- Trim helper to avoid roster lookup failures caused by trailing spaces
+	-- in arguments like: "/sota -500 Shkabra "
+	local function SOTA_Trim(s)
+		if s == nil then return nil end
+		return string.match(s, "^%s*(.-)%s*$")
+	end
+
 	--	Command: <item>
 	--	Syntax: "<itemlink>"
 	local _, _, itemId = string.find(msg, "item:(%d+):")
@@ -148,6 +155,12 @@ function SOTA_HandleSOTACommand(msg)
 		_, _, cmd, arg = string.find(msg, "(%S+)%s+(.+)");
 	else
 		cmd = msg;
+	end
+
+	-- Important: string.find captures the rest of the string with ".+", which
+	-- may include trailing spaces after the player name.
+	if arg then
+		arg = SOTA_Trim(arg)
 	end
 	
 
